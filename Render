@@ -1,0 +1,97 @@
+name: Render film
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_seconds:
+        description: "0 = full film (90 s). Or a short test, e.g. 6"
+        default: "0"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write the render script
+        run: |
+          cat > render.py <<'PYEOF'
+          import argparse, math, pathlib, subprocess, sys
+          from playwright.sync_api import sync_playwright
+
+          FPS, DUR = 30, 90
+          ap = argparse.ArgumentParser()
+          ap.add_argument('--shard', type=int, default=0)
+          ap.add_argument('--shards', type=int, default=1)
+          ap.add_argument('--test-seconds', type=float, default=0)
+          ap.add_argument('--out', default='chunk.mp4')
+          a = ap.parse_args()
+
+          total = round(FPS * (a.test_seconds or DUR))
+          per = math.ceil(total / a.shards)
+          start, end = a.shard * per, min(total, (a.shard + 1) * per)
+          if start >= end:
+              print('nothing to render for this shard')
+              sys.exit(0)
+          print(f'shard {a.shard}: frames {start}..{end - 1} of {total}', flush=True)
+
+          here = pathlib.Path('.').resolve()
+          ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', str(FPS), '-c:v', 'mjpeg', '-i', '-',
+                                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14', '-pix_fmt', 'yuv420p', '-r', str(FPS), '-g', str(FPS), a.out],
+                                stdin=subprocess.PIPE)
+          with sync_playwright() as p:
+              b = p.chromium.launch(args=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-webgl'])
+              page = b.new_page(viewport={'width': 1080, 'height': 1920}, device_scale_factor=1)
+              page.on('pageerror', lambda e: print('PAGE ERROR:', e, flush=True))
+              page.on('console', lambda m: print('page:', m.text, flush=True) if m.type == 'error' else None)
+              page.goto((here / 'skripsi-film.html').as_uri() + '?render=1')
+              page.add_style_tag(content='#ov{display:none!important}')
+              page.wait_for_function('typeof window.__seek === "function"', timeout=300000)
+              for i in range(start, end):
+                  page.evaluate(f'window.__seek({i / FPS})')
+                  ff.stdin.write(page.screenshot(type='jpeg', quality=95))
+                  if (i - start) % 30 == 0:
+                      print(f'frame {i}/{end}', flush=True)
+              b.close()
+          ff.stdin.close()
+          ff.wait()
+          sys.exit(ff.returncode)
+          PYEOF
+      - run: pip install playwright
+      - run: playwright install --with-deps chromium
+      - run: python render.py --shard ${{ matrix.shard }} --shards 8 --test-seconds ${{ inputs.test_seconds || 0 }} --out chunk-${{ matrix.shard }}.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.shard }}
+          path: chunk-${{ matrix.shard }}.mp4
+          retention-days: 1
+          if-no-files-found: ignore
+
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          merge-multiple: true
+      - name: Join the video chunks and add the audio
+        run: |
+          ls chunk-*.mp4 | sort -V | sed "s/.*/file '&'/" > list.txt
+          cat list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -i audio-mix.mp3 -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest skripsi-film.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skripsi-film-mp4
+          path: |
+            skripsi-film.mp4
+            bgm.mp3
+            sfx.mp3
